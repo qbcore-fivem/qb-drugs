@@ -207,6 +207,16 @@ local function PoliceCall()
     end
 end
 
+local function FinishDelivery()
+    TriggerServerEvent('qb-drugs:server:successDelivery')
+    activeDelivery = nil
+    if Config.UseTarget then
+        exports['qb-target']:RemoveZone('drugDeliveryZone')
+    else
+        drugDeliveryZone:destroy()
+    end
+end
+
 local function DeliverStuff()
     if deliveryTimeout > 0 then
         Wait(500)
@@ -218,18 +228,12 @@ local function DeliverStuff()
             disableMouse = false,
             disableCombat = true,
         }, {}, {}, {}, function() -- Done
-            TriggerServerEvent('qb-drugs:server:successDelivery', activeDelivery, true)
-            activeDelivery = nil
-            if Config.UseTarget then
-                exports['qb-target']:RemoveZone('drugDeliveryZone')
-            else
-                drugDeliveryZone:destroy()
-            end
+            FinishDelivery()
         end, function() -- Cancel
             ClearPedTasks(PlayerPedId())
         end)
     else
-        TriggerServerEvent('qb-drugs:server:successDelivery', activeDelivery, false)
+        FinishDelivery()
     end
     deliveryTimeout = 0
 end
@@ -398,6 +402,7 @@ RegisterNetEvent('qb-drugs:client:setLocation', function(locationData)
         return
     end
     activeDelivery = locationData
+    TriggerServerEvent('qb-drugs:server:startDelivery')
     deliveryTimeout = 300
     DeliveryTimer()
     SetMapBlip(activeDelivery['coords'].x, activeDelivery['coords'].y)
