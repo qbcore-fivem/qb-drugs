@@ -1,7 +1,22 @@
 QBCore = exports['qb-core']:GetCoreObject({ 'Functions', 'Commands' })
 sharedItems = exports['qb-core']:GetShared('Items')
+local Deliveries = {}
+local MaxDeliveryAmount = 3
+local DeliveryTimeLimit = 310
 
 -- Functions
+local function isNearCoords(src, coords)
+    return #(GetEntityCoords(GetPlayerPed(src)) - vector3(coords.x, coords.y, coords.z)) <= 5.0
+end
+
+local function isDeliveryLocation(coords)
+    if type(coords) ~= 'vector3' then return false end
+    for _, location in pairs(Config.DeliveryLocations) do
+        if #(coords - location.coords) < 1.0 then return true end
+    end
+    return false
+end
+
 exports('GetDealers', function()
     return Config.Dealers
 end)
@@ -15,13 +30,15 @@ end)
 RegisterNetEvent('qb-drugs:server:updateDealerItems', function(itemData, amount, dealer)
     local src = source
     local Player = exports['qb-core']:GetPlayer(src)
-    if not Player then return end
-    if Config.Dealers[dealer]['products'][itemData.slot].amount - 1 >= 0 then
-        Config.Dealers[dealer]['products'][itemData.slot].amount = Config.Dealers[dealer]['products'][itemData.slot].amount - amount
+    if not Player or type(itemData) ~= 'table' or math.type(amount) ~= 'integer' or amount < 1 then return end
+    local dealerData = Config.Dealers[dealer]
+    local product = dealerData and dealerData.products[itemData.slot]
+    if not product or not isNearCoords(src, dealerData.coords) then return end
+    if product.amount - 1 >= 0 then
+        product.amount = product.amount - amount
         TriggerClientEvent('qb-drugs:client:setDealerItems', -1, itemData, amount, dealer)
-    else
-        exports['qb-inventory']:RemoveItem(src, itemData.name, amount, false, 'qb-drugs:server:updateDealerItems')
-        Player.AddMoney('cash', amount * Config.Dealers[dealer]['products'][itemData.slot].price, 'qb-drugs:server:updateDealerItems')
+    elseif exports['qb-inventory']:RemoveItem(src, product.name, amount, false, 'qb-drugs:server:updateDealerItems') then
+        Player.AddMoney('cash', amount * product.price, 'qb-drugs:server:updateDealerItems')
         TriggerClientEvent('QBCore:Notify', src, Lang:t('error.item_unavailable'), 'error')
     end
 end)
@@ -29,25 +46,40 @@ end)
 RegisterNetEvent('qb-drugs:server:giveDeliveryItems', function(deliveryData)
     local src = source
     local Player = exports['qb-core']:GetPlayer(src)
-    if not Player then return end
-    local item = Config.DeliveryItems[deliveryData.item].item
-    if not item then return end
-    exports['qb-inventory']:AddItem(src, item, deliveryData.amount, false, false, 'qb-drugs:server:giveDeliveryItems')
-    TriggerClientEvent('qb-inventory:client:ItemBox', src, sharedItems[item], 'add')
+    if not Player or type(deliveryData) ~= 'table' then return end
+    if Deliveries[src] then return TriggerClientEvent('QBCore:Notify', src, Lang:t('error.pending_delivery'), 'error') end
+    local amount = deliveryData.amount
+    if math.type(amount) ~= 'integer' or amount < 1 or amount > MaxDeliveryAmount then return end
+    local itemData = Config.DeliveryItems[deliveryData.item]
+    if not itemData or Player.GetRep('dealer') < itemData.minrep then return end
+    local dealerData = Config.Dealers[deliveryData.dealer]
+    if not dealerData or not isNearCoords(src, dealerData.coords) or not isDeliveryLocation(deliveryData.coords) then return end
+    Deliveries[src] = { coords = deliveryData.coords, amount = amount, dealer = deliveryData.dealer, itemData = itemData }
+    exports['qb-inventory']:AddItem(src, itemData.item, amount, false, false, 'qb-drugs:server:giveDeliveryItems')
+    TriggerClientEvent('qb-inventory:client:ItemBox', src, sharedItems[itemData.item], 'add')
 end)
 
-RegisterNetEvent('qb-drugs:server:successDelivery', function(deliveryData, inTime)
+RegisterNetEvent('qb-drugs:server:startDelivery', function()
+    local delivery = Deliveries[source]
+    if not delivery or delivery.startedAt then return end
+    delivery.startedAt = os.time()
+end)
+
+RegisterNetEvent('qb-drugs:server:successDelivery', function()
     local src = source
     local Player = exports['qb-core']:GetPlayer(src)
-    if not Player then return end
-    local item = Config.DeliveryItems[deliveryData.item].item
+    local deliveryData = Deliveries[src]
+    if not Player or not deliveryData or not deliveryData.startedAt or not isNearCoords(src, deliveryData.coords) then return end
+    Deliveries[src] = nil
+    local item = deliveryData.itemData.item
     local itemAmount = deliveryData.amount
     local payout = deliveryData.itemData.payout * itemAmount
+    local inTime = os.time() - deliveryData.startedAt <= DeliveryTimeLimit
     local copsOnline = QBCore.Functions.GetDutyCount('police')
     local invItem = Player.GetItemByName(item)
     if inTime then
         if invItem and invItem.amount >= itemAmount then -- on time correct amount
-            exports['qb-inventory']:RemoveItem(src, item, itemAmount, false, 'qb-drugs:server:successDelivery')
+            if not exports['qb-inventory']:RemoveItem(src, item, itemAmount, false, 'qb-drugs:server:successDelivery') then return end
             if copsOnline > 0 then
                 local copModifier = copsOnline * Config.PoliceDeliveryModifier
                 if Config.UseMarkedBills then
@@ -72,10 +104,8 @@ RegisterNetEvent('qb-drugs:server:successDelivery', function(deliveryData, inTim
             end)
         else
             TriggerClientEvent('QBCore:Notify', src, Lang:t('error.order_not_right'), 'error') -- on time incorrect amount
-            if invItem then
-                local newItemAmount = invItem.amount
-                local modifiedPayout = deliveryData.itemData.payout * newItemAmount
-                exports['qb-inventory']:RemoveItem(src, item, newItemAmount, false, 'qb-drugs:server:successDelivery')
+            if invItem and exports['qb-inventory']:RemoveItem(src, item, invItem.amount, false, 'qb-drugs:server:successDelivery') then
+                local modifiedPayout = deliveryData.itemData.payout * invItem.amount
                 TriggerClientEvent('qb-inventory:client:ItemBox', src, sharedItems[item], 'remove')
                 Player.AddMoney('cash', math.floor(modifiedPayout / Config.WrongAmountFee), 'qb-drugs:server:successDelivery')
             end
@@ -87,7 +117,7 @@ RegisterNetEvent('qb-drugs:server:successDelivery', function(deliveryData, inTim
     else
         if invItem and invItem.amount >= itemAmount then -- late correct amount
             TriggerClientEvent('QBCore:Notify', src, Lang:t('error.too_late'), 'error')
-            exports['qb-inventory']:RemoveItem(src, item, itemAmount, false, 'qb-drugs:server:successDelivery')
+            if not exports['qb-inventory']:RemoveItem(src, item, itemAmount, false, 'qb-drugs:server:successDelivery') then return end
             Player.AddMoney('cash', math.floor(payout / Config.OverdueDeliveryFee), 'qb-drugs:server:successDelivery')
             TriggerClientEvent('qb-inventory:client:ItemBox', src, sharedItems[item], 'remove')
             SetTimeout(math.random(5000, 10000), function()
@@ -95,11 +125,9 @@ RegisterNetEvent('qb-drugs:server:successDelivery', function(deliveryData, inTim
                 Player.RemoveRep('dealer', Config.DeliveryRepLoss)
             end)
         else
-            if invItem then -- late incorrect amount
-                local newItemAmount = invItem.amount
-                local modifiedPayout = deliveryData.itemData.payout * newItemAmount
+            if invItem and exports['qb-inventory']:RemoveItem(src, item, invItem.amount, false, 'qb-drugs:server:successDelivery') then -- late incorrect amount
+                local modifiedPayout = deliveryData.itemData.payout * invItem.amount
                 TriggerClientEvent('QBCore:Notify', src, Lang:t('error.too_late'), 'error')
-                exports['qb-inventory']:RemoveItem(src, item, itemAmount, false, 'qb-drugs:server:successDelivery')
                 Player.AddMoney('cash', math.floor(modifiedPayout / Config.OverdueDeliveryFee), 'qb-drugs:server:successDelivery')
                 TriggerClientEvent('qb-inventory:client:ItemBox', src, sharedItems[item], 'remove')
                 SetTimeout(math.random(5000, 10000), function()
@@ -136,6 +164,10 @@ RegisterNetEvent('qb-drugs:server:dealerShop', function(currentDealer)
         items = repItems,
     })
     exports['qb-inventory']:OpenShop(src, dealerData.name)
+end)
+
+AddEventHandler('QBCore:Server:OnPlayerUnload', function(src)
+    Deliveries[src] = nil
 end)
 
 -- Commands
